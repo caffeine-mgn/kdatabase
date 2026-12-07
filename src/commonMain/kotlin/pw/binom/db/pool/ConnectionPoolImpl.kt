@@ -1,5 +1,7 @@
 package pw.binom.db.pool
 
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.channels.Channel
@@ -259,14 +261,45 @@ class ConnectionPoolImpl(
     }
 
     private fun onPooledClosed(pooled: PooledConnection) {
+        // Ставим возврат в очередь. Разберёт его ближайший `drainSuspend`
+        // под мьютексом.
         returns.trySend(Returned(pooled))
-        // Будим ожидающего: он проснётся, вызовет acquire, а тот разберёт
-        // возврат под мьютексом. Без пробуждения он проспал бы до таймаута.
-        waiters.forEach {
-            it.result = Handoff.Create
-            it.deferred.complete(Handoff.Create)
+
+        // 🔴 `waiters` — обычный ArrayList, который меняется в `acquire` ПОД
+        // мьютексом. Итерировать его здесь без блокировки нельзя: `acquire`
+        // в это время может добавлять ожидающего, и `forEach` падает с
+        // `ConcurrentModificationException`.
+        //
+        // Дефект наблюдался на стенде zanoza как «сервис умирает навсегда»:
+        // 20 параллельных запросов → одно соединение захвачено, остальные
+        // ждут; исключение из `forEach` вылетает внутри `finally` в
+        // `withConnection`, и соединение не возвращается в набор. Пул с
+        // maxConnections=1 после этого мёртв: `idle=0, inUse=1, waiters=N`
+        // навсегда, каждый следующий запрос падает через 10 секунд.
+        //
+        // Пробуждать надо КОПИЮ списка, снятую под мьютексом. Мьютекс здесь
+        // синхронный (`tryLock`), потому что `onPooledClosed` вызывается из
+        // не-suspend `close()`.
+        val snapshot = if (mutex.tryLock()) {
+            try {
+                val copy = waiters.toList()
+                waiters.clear()
+                copy
+            } finally {
+                mutex.unlock()
+            }
+        } else {
+            // Мьютекс занят: значит прямо сейчас идёт `acquire`/`drain`, и он
+            // сам разберёт возврат. Будить некого — очередь пуста или будет
+            // обработана. Ничего не делаем: это не потеря, а передача
+            // ответственности тому, кто держит замок.
+            emptyList()
         }
-        waiters.clear()
+
+        for (w in snapshot) {
+            w.result = Handoff.Create
+            w.deferred.complete(Handoff.Create)
+        }
     }
 
     // ---------------------------------------------------------------- acquire
@@ -295,9 +328,26 @@ class ConnectionPoolImpl(
                 try {
                     return createAndWrap()
                 } catch (e: Throwable) {
-                    mutex.withLock {
-                        creating--
-                        handoffLocked()
+                    // ⚠ NonCancellable ОБЯЗАТЕЛЕН.
+                    //
+                    // `mutex.withLock` — suspend. В уже отменённой корутине он
+                    // бросает CancellationException, не дойдя до тела, поэтому
+                    // `creating--` не выполнится. Счётчик `creating` остаётся
+                    // завышенным НАВСЕГДА, а `connectionCount = idle + inUse +
+                    // creating` — навсегда упёртым в `maxConnections`.
+                    //
+                    // Наблюдено на стенде: «открыто 8, занято 3, ждут 0» при
+                    // том, что Postgres видел 4 соединения и ни одной
+                    // `idle in transaction`. Пул считал живыми сокеты, которых
+                    // не было, и отказывал в выдаче навсегда.
+                    //
+                    // Отмена здесь — штатное событие: Ktor отменяет корутину
+                    // запроса, когда клиент рвёт соединение по таймауту.
+                    withContext(NonCancellable) {
+                        mutex.withLock {
+                            creating--
+                            handoffLocked()
+                        }
                     }
                     throw e
                 }
@@ -360,13 +410,89 @@ class ConnectionPoolImpl(
         return pooled
     }
 
-    private suspend fun createAndWrap(): PooledConnection {
-        val conn = factory.open()
-        return mutex.withLock {
-            creating--
-            _totalCreated++
-            val now = now()
-            wrapLocked(Entry(conn, now, now, now)).also { handoffLocked() }
+    /**
+     * Открыть соединение и зарегистрировать его в пуле.
+     *
+     * ## Почему `creating--` и закрытие в `NonCancellable`
+     *
+     * `factory.open()` — `suspend`-вызов, уходящий в сеть. Отмена приходит
+     * именно сюда. Дальше идёт `mutex.withLock` — тоже `suspend`: в
+     * отменённой корутине он бросит, не дойдя до тела, поэтому
+     *
+     * - `creating--` не выполнится → счётчик навсегда завышен;
+     * - уже ОТКРЫТОЕ соединение не попадёт ни в `idle`, ни в `inUse` →
+     *   оно потеряно навсегда, а Postgres продолжает его держать.
+     *
+     * Наблюдено на стенде: «открыто 8, занято 4» при трёх соединениях в
+     * `pg_stat_activity`. Четыре слота — фантомы от отменённых `exec`-запросов
+     * (клиент рвёт соединение по таймауту, Ktor отменяет корутину).
+     *
+     * Закрывать надо именно здесь: вызывающий `acquire` про это соединение
+     * ещё не знает.
+     */
+    /**
+     * Открыть соединение, но не дольше [timeout].
+     *
+     * ## Зачем таймаут на открытие, если есть `acquireTimeout`
+     *
+     * `acquireTimeout` проверяется ДО вызова фабрики — он ограничивает
+     * ожидание слота, а не время установки соединения. `factory.open()` —
+     * сетевой `suspend` без собственного ограничения: если сервер принял
+     * TCP, но молчит на рукопожатии (или Ktor-селектор не доставляет
+     * событие), открытие висит **вечно**.
+     *
+     * Пока оно висит, слот `creating` занят. Восемь таких — и пул мёртв,
+     * причём `inUse = 0`: никто ничего не делает, все ждут. Наблюдено на
+     * стенде: «открыто 8, занято 2, ждут 0» при пяти сессиях в Postgres,
+     * где одна висела в `idle in transaction`, а новые получали от сервера
+     * `FATAL: canceling authentication due to timeout`.
+     *
+     * ## Почему `withTimeout` безопасен здесь
+     *
+     * Он бросает `TimeoutCancellationException` внутрь `factory.open()`.
+     * Драйвер обязан на отмене закрыть свой сокет — это его работа (в
+     * `kpostgres` пока НЕ сделано, зафиксировано отдельно). Даже если не
+     * закроет, пул перестаёт считать слот занятым и восстанавливается:
+     * деградация вместо смерти.
+     */
+    private suspend fun createAndWrap(timeout: Duration = config.acquireTimeout): PooledConnection {
+        // ⚠ Таймаут обязателен, NonCancellable — НЕТ.
+        //
+        // Проверено на стенде: обёртка открытия в `NonCancellable` делает
+        // ХУЖЕ. Зависшее рукопожатие (`kpostgres` создаёт свой
+        // `SelectorManager` и не умеет отменяться) перестаёт прерываться
+        // вообще: слот `creating` занимается навсегда, восемь таких — и пул
+        // мёртв («открыто 8, занято 3, ждут 2», при том что никто ничего не
+        // делает).
+        //
+        // Поэтому наоборот: пусть отмена рвёт открытие, а слот возвращается.
+        // Полуоткрытый сокет в Postgres — беда драйвера (`kpostgres` не
+        // закрывает сокет при отмене; `FATAL: canceling authentication due to
+        // timeout` — его след), но пул при этом остаётся работоспособным.
+        // Деградация отдельных сессий лучше смерти всего пула.
+        val conn = withTimeoutOrNull(timeout) { factory.open() }
+            ?: throw SqlException(
+            "не удалось открыть соединение за ${timeout.inWholeMilliseconds} ms: " +
+                "фабрика не ответила, слот освобождён",
+        )
+        try {
+            return mutex.withLock {
+                creating--
+                _totalCreated++
+                val now = now()
+                wrapLocked(Entry(conn, now, now, now)).also { handoffLocked() }
+            }
+        } catch (e: Throwable) {
+            withContext(NonCancellable) {
+                mutex.withLock {
+                    creating--
+                    handoffLocked()
+                }
+                // Соединение открыто, но пулу неизвестно — закрываем, иначе
+                // оно утечёт вместе с сессией в Postgres.
+                runCatching { conn.close() }
+            }
+            throw e
         }
     }
 
@@ -430,8 +556,17 @@ class ConnectionPoolImpl(
             }
             throw e
         } finally {
-            c.close()
-            drainSuspend()
+            // ⚠ NonCancellable: `drainSuspend` — suspend, и в отменённой
+            // корутине он бросит, не вернув соединение в idle. `c.close()` не
+            // suspend и слот освободит, но вернуть его в очередь будет некому.
+            //
+            // Это тот же класс дефекта, что в `Connection.transaction`:
+            // очистка ресурсов обязана переживать отмену, иначе пул тихо
+            // теряет слоты, а Postgres о них ничего не знает.
+            withContext(NonCancellable) {
+                c.close()
+                drainSuspend()
+            }
         }
     }
 

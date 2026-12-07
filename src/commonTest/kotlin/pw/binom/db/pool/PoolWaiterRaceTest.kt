@@ -3,7 +3,7 @@ package pw.binom.db.pool
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.delay
-import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.test.runTest
 import kotlin.test.Test
 import kotlin.test.assertTrue
 import kotlin.time.Duration.Companion.milliseconds
@@ -63,7 +63,7 @@ class PoolWaiterRaceTest {
      * таймаут, но пул обязан остаться работоспособным.
      */
     @Test
-    fun `после всплеска на одном соединении пул жив`() = runBlocking {
+    fun `после всплеска на одном соединении пул жив`() = runTest {
         val p = pool(max = 1, timeoutMillis = 300)
 
         val jobs = (1..30).map {
@@ -93,7 +93,7 @@ class PoolWaiterRaceTest {
      * может не хватить. Пять волн по 10 клиентов — уже устойчиво ловит.
      */
     @Test
-    fun `пять волн подряд не теряют соединение`() = runBlocking {
+    fun `пять волн подряд не теряют соединение`() = runTest {
         val p = pool(max = 1, timeoutMillis = 200)
 
         repeat(5) { wave ->
@@ -126,7 +126,7 @@ class PoolWaiterRaceTest {
      * исходное и ломает возврат ресурса. Проверяем прямо.
      */
     @Test
-    fun `закрытие соединения не бросает при активных ожидающих`() = runBlocking {
+    fun `закрытие соединения не бросает при активных ожидающих`() = runTest {
         val p = pool(max = 1, timeoutMillis = 300)
 
         // Один держит, десять ждут — очередь непуста в момент возврата.
@@ -149,8 +149,10 @@ class PoolWaiterRaceTest {
         // Ни одно падение не должно быть ConcurrentModificationException.
         for (r in results) {
             val e = r.exceptionOrNull()
+            // ⚠️ Проверка по ТЕКСТУ, а не по типу: `java.util.*` недоступен в
+            // native-целях (macOS), а тест обязан собираться везде.
             assertTrue(
-                e !is java.util.ConcurrentModificationException,
+                e == null || !e.toString().contains("ConcurrentModification"),
                 "гонка по waiters воспроизвелась: $e",
             )
         }
